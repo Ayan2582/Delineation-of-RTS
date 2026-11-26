@@ -126,7 +126,8 @@ def plot_run(results: Path, run: str) -> Path:
     rows = _split_rows(results, exp, fold, int(seed))
 
     fig, (a, b, c) = plt.subplots(1, 3, figsize=(16, 4.4))
-    losses = [k for k in h.columns if k.startswith("train_loss_")]
+    # cascade's later-stage losses (train_loss_classifier_1, ...) stay in the CSV: SERIES has 6 colours
+    losses = [k for k in h.columns if k.startswith("train_loss_") and not re.search(r"_\d+$", k)]
     a.plot(h["epoch"], h["train_loss"], color=INK, label="total")
     for k, col in zip(losses, SERIES):
         a.plot(h["epoch"], h[k], color=col, label=k.removeprefix("train_loss_"))

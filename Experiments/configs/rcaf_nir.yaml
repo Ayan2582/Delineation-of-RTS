@@ -1,0 +1,15 @@
+# rcaf phase 1, NIR branch. ImageNet Swin-V2-T on the single NIR band (stem = RGB weights summed,
+# i.e. the band repeated to 3 channels as in the paper), cascade head + scale-only band gate.
+_base_: base.yaml
+name: rcaf_nir
+experiment: single_fpn
+streams:
+  swin: [nir]
+flags: {}
+data:
+  swin_norm: zscore                   # ImageNet backbone: z-scored band
+model:
+  optical: swin_v2_t
+  cascade: true
+  band_gate: true
+  band_gate_neutral: false

@@ -12,6 +12,7 @@ At initialisation g = 1 and the gate is the identity, so the pretrained backbone
 input it saw before. g -> 0 replaces a band by its neutral value (a band the model learns to
 distrust); g > 1 sharpens it. Padding (0 in every band, from pad_collate) stays 0.
 Trained together with aug.band_drop_p, which teaches it what a missing band looks like.
+With model.band_gate_neutral=false there is no neutral value and the gate only scales: x_b' = g_b * x_b.
 `last_gate` holds the latest (B, C) gate values, detached, for the band-weight plots.
 """
 from __future__ import annotations
@@ -21,12 +22,12 @@ import torch.nn as nn
 
 
 class BandGate(nn.Module):
-    def __init__(self, n_bands: int, hidden: int = 32):
+    def __init__(self, n_bands: int, hidden: int = 32, neutral: bool = True):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(2 * n_bands, hidden), nn.ReLU(inplace=True), nn.Linear(hidden, n_bands))
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
-        self.neutral = nn.Parameter(torch.zeros(n_bands))
+        self.neutral = nn.Parameter(torch.zeros(n_bands)) if neutral else None
         self.last_gate = None
 
     def forward(self, x):
@@ -36,5 +37,7 @@ class BandGate(nn.Module):
         var = (((x - mean[..., None, None]) ** 2) * valid).sum((2, 3)) / n
         g = 2 * torch.sigmoid(self.mlp(torch.cat([mean, (var + 1e-6).sqrt()], 1)))   # (B, C)
         self.last_gate = g.detach()
+        if self.neutral is None:
+            return g[..., None, None] * x * valid
         nb = self.neutral[None, :, None, None]
         return (nb + g[..., None, None] * (x - nb)) * valid

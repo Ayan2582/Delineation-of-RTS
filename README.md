@@ -9,7 +9,7 @@ fused. Scores use the challenge's COCO mask AP (maxDets = 10).
 
 ```
 Experiments/            the training / evaluation pipeline (everything current lives here)
-  configs/              base.yaml + one YAML per experiment (e1 … e6); `_base_` inheritance
+  configs/              base.yaml + one YAML per experiment (e1 … e8_final); `_base_` inheritance
   models/               backbones, fusion, band gate, boundary head, OHEM, semantic-seg head, model factory
   splits/               grouped_folds.json (GeoAI), darts_grouped_folds.json (DARTS): leak-free CV + local test
   config.py             config loading, CLI overrides, band-stream resolution
@@ -77,6 +77,10 @@ stats, or mapped to the Satlas RGB/255 input (`data.swin_norm: satlas`).
 | `e2_gate` | E2 + learned per-image band gate (`models/gate.py`) |
 | `e2_boundary` | E2 + boundary branch in the mask head (`models/boundary.py`) |
 | `e6` | E2 + band gate + boundary head |
+| `e6_cascade` | E6 with a 3-stage cascade box head (`models/cascade.py`) |
+| `e6_scale` | E6 with a scale-only band gate (`x' = g * x`, no learned neutral value) |
+| `e6_scale_cascade` | E6 with the scale-only gate and the cascade box head |
+| `e8_final` | E2 + scale-only band gate, no boundary head: plain Mask R-CNN with per-image band scaling (final model) |
 
 Shared options are set in `base.yaml` or with `--override`: OHEM (`model.ohem`), copy-paste
 (`aug.copy_paste_p`), band dropout, input upscaling, and the optical backbone (Swin-V2-B/T, ResNet).
@@ -95,9 +99,26 @@ Shared options are set in `base.yaml` or with `--override`: OHEM (`model.ohem`),
 | **e6** | 2 | **0.149 ± 0.020** | **0.361** | **0.094** |
 | e6 (+cp, OHEM) | 2 | 0.128 ± 0.017 | 0.347 | 0.062 |
 | e6, DARTS-pretrained | 1 | 0.122 | 0.290 | 0.080 |
+| e8_final | 2 | 0.133 ± 0.010 | 0.327 | 0.078 |
 
 Recipes differ slightly between rows (folds, seeds, augmentation). The per-run CSVs and configs are in
 `results/` (not in git).
+
+### Final model and leaderboard
+
+**`e8_final` is the final model.** It is E2 (all 8 bands into Swin-V2-B, then FPN and Mask R-CNN) plus
+a scale-only band gate (`x' = g · x`, one weight per band per image). It has no boundary head.
+- On local test it ties e6_scale (0.130) and stays within the fold-to-fold noise of e6 (0.149). e6's
+  lead comes entirely from its fold 2 (0.163).
+- It is simpler than e6, has the best AP_small, and has a smaller train–test gap.
+
+For the submission, e8_final was retrained on all 756 labelled chips (`--fold all`, no val, last
+epoch kept). It reached **AP50 = 41 (0.41) on the challenge leaderboard**.
+
+```bash
+python train.py --config configs/e8_final.yaml --fold all --seed 2 --override train.epochs=40
+python submission.py --model outputs/runs/e8_final/foldall_seed2/best.pth
+```
 
 ## Usage
 
@@ -136,6 +157,8 @@ pretraining, and prints the cross-fold summaries.
 
 - **Overfitting is the ceiling.** Train AP is about 0.65 against local test AP of about 0.12–0.15. Larger
   or extra modules move test AP by roughly the fold-to-fold noise (±0.02).
+- **A simple model is enough.** The scale-only band gate gives most of what the extra modules give:
+  e8_final matches e6_scale, and the boundary head and cascade head add nothing measurable on top.
 - **Fold 1 val is easy.** Every model scores about 0.20–0.24 val AP on fold 1 but about 0.12 on test.
   Compare runs on local test AP, not val.
 - **DARTS pretraining did not help** (0.122 test). It sped up convergence but did not raise the ceiling.

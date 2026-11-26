@@ -1,0 +1,5 @@
+# E6 with a scale-only band gate: x' = g * x, no learned neutral value. Compare with e6.
+_base_: e6.yaml
+name: e6_scale
+model:
+  band_gate_neutral: false

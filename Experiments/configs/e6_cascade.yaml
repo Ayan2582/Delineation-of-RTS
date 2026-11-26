@@ -1,0 +1,5 @@
+# E6 with a 3-stage cascade box head (IoU 0.5 / 0.6 / 0.7): tighter boxes for AP75. Compare with e6.
+_base_: e6.yaml
+name: e6_cascade
+model:
+  cascade: true

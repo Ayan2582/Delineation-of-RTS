@@ -53,12 +53,23 @@ model:
   ohem: false                         # online hard example mining in the RoI heads (models/ohem.py)
   ohem_rois: 128                      # with ohem: hardest RoIs kept per image (the random sampler keeps 512)
   ohem_nms: 0.7                       # with ohem: NMS IoU among candidates before picking; 1.0 = no NMS
-  # E2+gate / E2+boundary / E6 modules; off here, switched on by e2_gate.yaml, e2_boundary.yaml, e6.yaml
+  # E2+gate / E2+boundary / E6 modules; off here, switched on by e2_gate.yaml, e2_boundary.yaml, e6*.yaml
   band_gate: false                    # learned per-image trust in each input band (models/gate.py)
   band_gate_hidden: 32                # gate MLP width
+  band_gate_neutral: true             # true: x' = n + g (x - n), n learned; false: scale only, x' = g x
   boundary_head: false                # boundary branch fused into the mask predictor (models/boundary.py)
   boundary_dim: 128                   # boundary branch width
   boundary_weight: 1.0                # loss_boundary = this * (BCE + Dice) on the RoI outline
+  cascade: false                      # box stages at rising IoU instead of one (models/cascade.py); not with ohem
+  cascade_ious: [0.5, 0.6, 0.7]       # with cascade: foreground IoU per stage
+  cascade_reg_weights: [[10, 10, 5, 5], [20, 20, 10, 10], [30, 30, 15, 15]]   # box coder weights per stage
+  # rcaf_fpn (rcaf_e8.yaml) only: Li et al. 2025 residual cross-modality attention fusion (models/rcaf.py)
+  aux_optical: swin_v2_t              # backbone of each aux band's branch (streams.terrain = one branch per band)
+  rcaf_heads_dim: 64                  # attention head width; heads per level = max(2, channels / this)
+  rcaf_kv_pool: [8, 4, 2, 1]          # K/V average-pool stride at C2-C5 (Q stays full resolution)
+  freeze_branches: false              # paper phase 2: RGB + aux backbones fixed, only gate/fusion/FPN/heads train
+  branch_init: null                   # {rgb: best.pth, nir: best.pth, ndvi: best.pth} of the unimodal rcaf_* runs;
+                                      # loaded by train.py at the start of a run (not on resume)
   # E5 (seg_* experiments) only; Mask R-CNN experiments ignore these, E5 ignores anchors/RoI/ohem
   seg_channels: 128                   # semantic-FPN decoder width
   seg_thresh: 0.5                     # RTS probability threshold before connected components

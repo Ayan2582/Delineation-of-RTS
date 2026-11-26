@@ -19,18 +19,24 @@ def expand_stem(conv: nn.Conv2d, k: int) -> nn.Conv2d:
     RGB weights are copied, each extra channel gets the mean of the RGB weights, then ALL
     weights are scaled by 3/k. The sum over input channels is unchanged, so a constant input
     produces the same activation as before. The bias is kept as is.
+
+    k = 1 sums the RGB weights: exactly the same as feeding the band repeated to 3 channels
+    (Li et al. 2025, single-band NIR / NDVI branches).
     """
     w = conv.weight.data
     if w.shape[1] != 3:
         raise ValueError(f"expected a 3-channel stem, got {w.shape[1]}")
-    if k < 3:
-        raise ValueError(f"cannot expand a stem to {k} < 3 channels")
+    if k == 2 or k < 1:
+        raise ValueError(f"cannot expand a stem to {k} channels (1 or >= 3)")
     if k == 3:
         return conv
-    extra = w.mean(1, keepdim=True).expand(-1, k - 3, -1, -1)
     new = nn.Conv2d(k, conv.out_channels, conv.kernel_size, conv.stride, conv.padding,
                     conv.dilation, conv.groups, conv.bias is not None)
-    new.weight.data.copy_(torch.cat([w, extra], 1) * (3 / k))
+    if k == 1:
+        new.weight.data.copy_(w.sum(1, keepdim=True))
+    else:
+        extra = w.mean(1, keepdim=True).expand(-1, k - 3, -1, -1)
+        new.weight.data.copy_(torch.cat([w, extra], 1) * (3 / k))
     if conv.bias is not None:
         new.bias.data.copy_(conv.bias.data)
     return new

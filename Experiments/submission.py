@@ -30,14 +30,14 @@ import yaml
 from pycocotools import mask as mask_utils
 
 # ============================== constants: edit these ==============================
-MODEL      = "../results/e6_pretrained/outputs/runs/e6_darts_darts_ft/fold1_seed0/best.pth"   # checkpoint to use
+MODEL      = r"C:\Users\moham\Downloads\e8_final_all\outputs\runs\e8_final\foldall_seed2\best.pth"   # checkpoint to use
 MAX_DETS   = 10   # predictions kept per image (the scorer uses at most 10)
 NO_OVERLAP = True     # later masks may not reuse pixels of higher-scoring masks
-MIN_KEEP   = 1      # with NO_OVERLAP: drop a mask left with less than this share of its pixels
+MIN_KEEP   = 0.5     # with NO_OVERLAP: drop a mask left with less than this share of its pixels
 MIN_SCORE  = 0.1  # drop predictions below this score (the model already drops < 0.05)
 DATA_ROOT  = "../competition_release"                                       # release folder
 STATS      = None     # fold's stats_*.json; None = the run's stats.json next to best.pth, else recomputed
-OUT        = "../submissions/e6_pretrained_best_1/submission.json"
+OUT        = "../submissions/e8_final_all_min_05/submission.json"
 BATCH_SIZE = 4
 # ===================================================================================
 
@@ -153,8 +153,8 @@ def main():
     cfg, model, ckpt = load_model(model_path, root)
     model.to(device)
     fold = ckpt["run"]["fold"]
-    run_stats = model_path.parent / "stats.json"          # train.py copies the fold's stats here
-    stats = resolve(args.stats) if args.stats else (run_stats if run_stats.exists() else None)
+    run_stats_file = model_path.parent / "stats.json"     # train.py copies the fold's stats here
+    stats = resolve(args.stats) if args.stats else (run_stats_file if run_stats_file.exists() else None)
     mean, std, stats_src = run_stats(cfg, fold, stats)
 
     si = stream_indices(cfg)

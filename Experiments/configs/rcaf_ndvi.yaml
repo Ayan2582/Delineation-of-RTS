@@ -1,0 +1,14 @@
+# rcaf phase 1, NDVI branch. Same as rcaf_nir.yaml with NDVI.
+_base_: base.yaml
+name: rcaf_ndvi
+experiment: single_fpn
+streams:
+  swin: [ndvi]
+flags: {}
+data:
+  swin_norm: zscore
+model:
+  optical: swin_v2_t
+  cascade: true
+  band_gate: true
+  band_gate_neutral: false

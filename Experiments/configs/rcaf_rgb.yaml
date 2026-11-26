@@ -1,0 +1,14 @@
+# rcaf phase 1, RGB branch (Li et al. 2025 unimodal pretraining). Satlas Swin-V2-B on RGB only,
+# cascade Mask R-CNN (the paper's decoder) + e8_final's scale-only band gate. Its best.pth gives
+# rcaf_e8 its RGB backbone; on its own it is the paper's "RGB only" row.
+_base_: base.yaml
+name: rcaf_rgb
+experiment: single_fpn
+streams:
+  swin: [red, green, blue]
+flags: {}
+model:
+  optical: swin_v2_b
+  cascade: true
+  band_gate: true
+  band_gate_neutral: false

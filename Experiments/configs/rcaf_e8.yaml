@@ -1,0 +1,21 @@
+# rcaf_e8: the best model of Li et al. (IEEE JSTARS 2025) + e8_final's scale-only band gate.
+#   RGB -> Satlas Swin-V2-B, NIR -> Swin-V2-T, NDVI -> Swin-V2-T          (one multiscale ViT per modality)
+#   residual cross-modality attention fusion at C2-C5 (RGB = query)        (models/rcaf.py)
+#   FPN -> cascade Mask R-CNN                                              (the paper's decoder)
+#   x' = g * x per band in front of all three branches                     (e8_final, models/gate.py)
+# Phase 2 of the paper's schedule: model.branch_init points at the rcaf_rgb / rcaf_nir / rcaf_ndvi
+# best.pth of the same fold (the notebook fills it in) and the branches stay frozen.
+_base_: base.yaml
+name: rcaf_e8
+experiment: rcaf_fpn
+streams:
+  swin: [red, green, blue]            # query branch (Satlas norm)
+  terrain: [nir, ndvi]                # one aux branch per band, in this order (z-scored)
+flags: {}
+model:
+  optical: swin_v2_b
+  aux_optical: swin_v2_t
+  cascade: true
+  band_gate: true
+  band_gate_neutral: false
+  freeze_branches: true

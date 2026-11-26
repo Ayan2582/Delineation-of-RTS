@@ -23,6 +23,7 @@ from data import (Augment, InstanceBank, band_index, build_test_loader, drop_pos
 from models.backbones import TERRAIN_CHANNELS, expand_stem
 from models.boundary import BoundaryMaskPredictor, BoundaryRoIHeads, boundary_targets
 from models.build import ScaledTransform, build_model
+from models.cascade import CascadeRoIHeads
 from models.gate import BandGate
 from models.ohem import OHEMRoIHeads
 from models.seg import SegModel, gap_weights
@@ -57,6 +58,20 @@ CASES = [
     ("configs/e6.yaml", ["model.input_scale=2.0", "data.swin_norm=satlas", "aug.band_drop_p=0.1"], ALL8, [], "fpn"),
     ("configs/e6.yaml", ["model.ohem=true"], ALL8, [], "fpn"),
     ("configs/e4.yaml", ["model.band_gate=true", "model.boundary_head=true"], OPT4, TER3, "fpn"),
+    ("configs/e6_cascade.yaml", ["model.ohem=false"], ALL8, [], "fpn"),
+    ("configs/e6_cascade.yaml", ["model.ohem=false", "model.input_scale=2.0", "data.swin_norm=satlas"], ALL8, [], "fpn"),
+    ("configs/e6_scale.yaml", [], ALL8, [], "fpn"),
+    ("configs/e6_scale_cascade.yaml", ["model.ohem=false"], ALL8, [], "fpn"),
+    ("configs/e8_final.yaml", [], ALL8, [], "fpn"),
+    # Li et al. 2025 residual cross-modality attention fusion + e8 gate: phase-1 unimodal runs, then phase 2
+    ("configs/rcaf_rgb.yaml", [], ["red", "green", "blue"], [], "fpn"),
+    ("configs/rcaf_nir.yaml", ["data.swin_norm=zscore"], ["nir"], [], "fpn"),
+    ("configs/rcaf_ndvi.yaml", ["data.swin_norm=zscore"], ["ndvi"], [], "fpn"),
+    ("configs/rcaf_e8.yaml", [], ["red", "green", "blue"], ["nir", "ndvi"], "fpn"),
+    ("configs/rcaf_e8.yaml", ["model.input_scale=2.0", "data.swin_norm=satlas"], ["red", "green", "blue"],
+     ["nir", "ndvi"], "fpn"),
+    ("configs/rcaf_e8.yaml", ["model.freeze_branches=false", "model.band_gate=false"], ["red", "green", "blue"],
+     ["nir", "ndvi"], "fpn"),
 ]
 
 
@@ -75,6 +90,14 @@ def fake_batch(n=2):
 
 def check_expand_stem():
     conv = nn.Conv2d(3, 128, 4, 4)
+    one = expand_stem(conv, 1)                                # 1 band == the band repeated to 3 channels
+    x1 = torch.randn(1, 1, 8, 8)
+    assert one.in_channels == 1 and torch.allclose(one(x1), conv(x1.expand(-1, 3, -1, -1)), atol=1e-5)
+    try:
+        expand_stem(conv, 2)
+        raise AssertionError("a 2-channel stem must be rejected")
+    except ValueError:
+        pass
     for k in (3, 4, 7, 8):
         new = expand_stem(conv, k)
         assert new.in_channels == k
@@ -265,6 +288,16 @@ def check_gate_boundary():
     assert torch.allclose(y[0], torch.arange(8.0)[:, None, None].expand(8, 20, 30), atol=1e-4)
     assert torch.all(y[1, :, 15:] == 0), "gate filled the padding"
 
+    g = BandGate(8, neutral=False)                           # scale only
+    assert "neutral" not in g.state_dict()
+    y = g(x)
+    assert torch.allclose(y, x, atol=1e-6) and torch.all(y[1, :, 15:] == 0)
+    with torch.no_grad():
+        g.mlp[-1].bias.copy_(torch.linspace(-2, 2, 8))
+    y = g(x)
+    assert torch.allclose(y, g.last_gate[..., None, None] * x, atol=1e-6) and torch.all(y[1, :, 15:] == 0)
+    assert g.last_gate[0].std() > 0.1, "scale gate not per band"
+
     m = torch.zeros(1, 28, 28)
     m[0, 7:21, 7:21] = 1
     box = torch.tensor([[0.0, 0.0, 28.0, 28.0]])
@@ -279,6 +312,144 @@ def check_gate_boundary():
     f = torch.randn(3, 16, 14, 14)
     assert torch.allclose(bp(f), mp(f), atol=1e-5) and bp.last_boundary.shape == (3, 28, 28)
     print("gate + boundary: ok")
+
+
+def check_cascade():
+    """Stage labels follow the stage's IoU, zero deltas keep boxes, scores are the stages' mean probability,
+    the backbone gradient is scaled by 1 / n_stages, and empty GT or degenerate boxes keep the losses finite."""
+    from torchvision.models.detection.faster_rcnn import FastRCNNPredictor, TwoMLPHead
+    from torchvision.models.detection.mask_rcnn import MaskRCNNHeads, MaskRCNNPredictor
+    from torchvision.models.detection.roi_heads import RoIHeads
+    from torchvision.ops import MultiScaleRoIAlign
+    rh = RoIHeads(MultiScaleRoIAlign(["0"], 7, 2), TwoMLPHead(8 * 49, 32), FastRCNNPredictor(32, 2),
+                  0.5, 0.5, 512, 0.25, None, 0.05, 0.5, 100,
+                  mask_roi_pool=MultiScaleRoIAlign(["0"], 14, 2), mask_head=MaskRCNNHeads(8, [16], 1),
+                  mask_predictor=MaskRCNNPredictor(16, 16, 2))
+    CascadeRoIHeads.from_roi_heads(rh, [0.5, 0.6, 0.7], [[10, 10, 5, 5], [20, 20, 10, 10], [30, 30, 15, 15]])
+    assert rh.n_stages == 3 and len(rh.later_box_heads) == 2
+    assert rh.box_coder.weights == (10.0, 10.0, 5.0, 5.0) and rh.proposal_matcher.high_threshold == 0.5
+    assert not torch.equal(rh.later_box_heads[0].fc6.weight, rh.later_box_heads[1].fc6.weight), "stages share init"
+    shapes = [(128, 128)]
+    feats = {"0": torch.randn(1, 8, 32, 32)}
+    masks = torch.zeros(1, 128, 128, dtype=torch.uint8)
+    masks[0, 0:100, 0:100] = 1
+    tgt = [{"boxes": torch.tensor([[0.0, 0.0, 100.0, 100.0]]), "labels": torch.ones(1, dtype=torch.int64), "masks": masks}]
+    box = [torch.tensor([[0.0, 0.0, 100.0, 65.0]])]           # IoU 0.65 with the GT
+    assert rh._label(1, box, tgt)[0][0].tolist() == [1], "IoU 0.65 is foreground at stage threshold 0.6"
+    assert rh._label(2, box, tgt)[0][0].tolist() == [0], "IoU 0.65 is background at stage threshold 0.7"
+    no_gt = dict(tgt[0], boxes=tgt[0]["boxes"][:0], labels=tgt[0]["labels"][:0], masks=masks[:0])
+    assert rh._label(1, box, [no_gt])[0][0].tolist() == [0], "no GT means background"
+
+    # zero deltas keep boxes; a box the deltas collapse is dropped in training only
+    boxes = [torch.tensor([[10.0, 20.0, 50.0, 70.0], [5.0, 5.0, 25.0, 45.0]])]
+    rh.eval()
+    assert torch.allclose(rh._refine(2, torch.zeros(2, 8), boxes, shapes)[0], boxes[0], atol=1e-4), "zero deltas moved boxes"
+    d = torch.zeros(2, 8)
+    d[1, 6:] = -400.0                                         # exp(-400 / 15): width and height ~ 0
+    assert len(rh._refine(2, d, boxes, shapes)[0]) == 2       # inference keeps boxes aligned with their scores
+    rh.train()
+    assert len(rh._refine(2, d, boxes, shapes)[0]) == 1, "degenerate box survived refinement"
+
+    # gradient into the features: scaled in training only, the value is unchanged
+    def feature_grad(train):
+        rh.train(train)
+        f = {"0": feats["0"].clone().requires_grad_()}
+        logits, _ = rh._run_stage(0, f, boxes, shapes)
+        logits.sum().backward()
+        rh.zero_grad()
+        return f["0"].grad, logits.detach()
+    (g_train, v_train), (g_eval, v_eval) = feature_grad(True), feature_grad(False)
+    assert torch.allclose(g_train, g_eval / 3, atol=1e-5) and g_eval.abs().sum() > 0, "gradient not scaled by 1/3"
+    assert torch.allclose(v_train, v_eval, atol=1e-5)
+
+    # scores: mean of the stages' probabilities, on the last stage's boxes
+    rh.eval()
+    stage_p = torch.tensor([[0.2, 0.3, 0.7], [0.4, 0.3, 0.8]])    # P(RTS) per (box, stage)
+    rh._run_stage = lambda k, f, b, s: (torch.stack([1 - stage_p[:, k], stage_p[:, k]], 1).log(), torch.zeros(2, 8))
+    out = rh(feats, boxes, shapes)[0][0]
+    del rh._run_stage
+    assert np.allclose(sorted(out["scores"].tolist()), sorted(stage_p.mean(1).tolist()), atol=1e-5), out["scores"]
+    assert out["masks"].shape[0] == len(out["scores"]) and out["boxes"].shape[1] == 4
+
+    # real forward: one chip with GT, one without
+    rh.train()
+    props = [torch.tensor([[x, y, x + w, y + w] for x in range(0, 90, 9) for y in range(0, 90, 9) for w in (20, 40)],
+                          dtype=torch.float32)] * 2
+    two = {"0": torch.randn(2, 8, 32, 32)}
+    _, losses = rh(two, props, shapes * 2, [tgt[0], no_gt])
+    assert {"loss_classifier", "loss_box_reg", "loss_classifier_1", "loss_box_reg_1", "loss_classifier_2",
+            "loss_box_reg_2", "loss_mask"} == set(losses), list(losses)
+    assert all(torch.isfinite(v) for v in losses.values()), losses
+    sum(losses.values()).backward()
+    assert rh.later_box_predictors[1].cls_score.weight.grad is not None
+
+    # no refined box left at all must not give a NaN loss
+    rh.zero_grad()
+    rh._refine = lambda k, d, b, s: [x[:0] for x in b]
+    _, losses = rh(two, props, shapes * 2, [tgt[0], no_gt])
+    del rh._refine
+    assert losses["loss_classifier_1"] == 0 and all(torch.isfinite(v) for v in losses.values()), losses
+
+    for overrides in (["model.cascade=true", "model.ohem=true"], ["model.cascade=true", "model.num_classes=3"]):
+        try:
+            build_model(load_config("configs/e6.yaml", [*overrides, "model.pretrained=false"]))
+            raise AssertionError(f"{overrides} must be rejected")
+        except ValueError:
+            pass
+    print("cascade: ok")
+
+
+def check_rcaf():
+    """Cross-attention is zero at init (F'' = residual sum), padding keys are ignored, every query position
+    is answered, and load_branches copies unimodal backbones into the right branches and rejects bad sets."""
+    import tempfile
+    from pathlib import Path
+    from models.rcaf import CrossModalAttention, load_branches
+
+    att = CrossModalAttention(64, 2, kv_pool=2)
+    rgb, aux = torch.randn(2, 64, 12, 10), torch.randn(2, 64, 12, 10)
+    assert torch.all(att(rgb, aux) == 0), "F' must be 0 at initialisation"
+    nn.init.normal_(att.out.weight, std=0.1)
+    valid = torch.ones(2, 1, 12, 10)
+    valid[1, :, 6:] = 0                                      # chip 1: bottom half is padding
+    noisy = aux.clone()
+    noisy[1, :, 6:] = 1e3                                    # anything in the padding must not matter
+    a, b = att(rgb, aux, valid), att(rgb, noisy, valid)
+    assert a.shape == rgb.shape and torch.allclose(a, b, atol=1e-4), "padding keys leaked into attention"
+    assert torch.isfinite(att(rgb, aux, torch.zeros_like(valid))).all(), "all-padding map gave NaN"
+
+    cfg = lambda f, o=(): load_config(f"configs/{f}.yaml", ["model.pretrained=false", *o])
+    model = build_model(cfg("rcaf_e8"))
+    bb = model.backbone
+    assert bb.aux_names == ["nir", "ndvi"] and bb.freeze_branches
+    assert not any(p.requires_grad for m in bb.frozen_modules() for p in m.parameters())
+    assert all(p.requires_grad for p in [*bb.fusion.parameters(), *bb.gate.parameters(), *bb.fpn.parameters()])
+    model.train()
+    assert not bb.swin.training and not bb.aux[0].body.training and bb.fusion.training, "frozen branches must stay eval"
+    with torch.no_grad():
+        bb(torch.randn(1, 5, 64, 64))
+    assert all(torch.all(c == 0) for c in bb.fusion.last_cross), "F' must be 0 at initialisation"
+    with tempfile.TemporaryDirectory() as d:
+        paths = {}
+        for branch, conf in (("rgb", "rcaf_rgb"), ("nir", "rcaf_nir"), ("ndvi", "rcaf_ndvi")):
+            uni = build_model(cfg(conf, ["data.swin_norm=zscore"]))
+            paths[branch] = str(Path(d) / f"{branch}.pth")
+            torch.save({"model": uni.state_dict()}, paths[branch])
+            src = uni.backbone.swin.state_dict()
+            dst = bb.swin if branch == "rgb" else bb.aux[bb.aux_names.index(branch)].body
+            assert not all(torch.equal(src[k], v) for k, v in dst.state_dict().items()), branch
+        load_branches(model, paths)
+        for branch in paths:
+            src = torch.load(paths[branch], weights_only=False)["model"]
+            dst = bb.swin if branch == "rgb" else bb.aux[bb.aux_names.index(branch)].body
+            assert all(torch.equal(src["backbone.swin." + k], v) for k, v in dst.state_dict().items()), branch
+        for bad in ({"rgb": paths["rgb"]}, {**paths, "dem": paths["rgb"]}, {**paths, "nir": paths["rgb"]}):
+            try:
+                load_branches(model, bad)
+                raise AssertionError(f"load_branches accepted {list(bad)}")
+            except (ValueError, RuntimeError):
+                pass
+    print("rcaf: ok")
 
 
 def check_fold_all(extra=()):
@@ -338,9 +509,16 @@ def run_case(path, overrides, exp_swin, exp_ter, head, pretrained, images, targe
         assert model.transform.scale == float(cfg["model"]["input_scale"])
         check_scaled_transform(model.transform)
     bb = model.backbone
+    rcaf = bb.aux is not None
+    assert rcaf == (cfg["experiment"] == "rcaf_fpn"), name
     assert bb.swin.stem.in_channels == len(exp_swin), name
-    check_freeze(bb.swin, int(cfg["model"]["freeze_optical"]))
-    if exp_ter:
+    if bb.freeze_branches:
+        assert not any(p.requires_grad for m in bb.frozen_modules() for p in m.parameters()), name
+    else:
+        check_freeze(bb.swin, int(cfg["model"]["freeze_optical"]))
+    if rcaf:
+        assert [a.body.stem.in_channels for a in bb.aux] == [1] * len(exp_ter), name
+    elif exp_ter:
         assert bb.terrain.stem.in_channels == len(exp_ter), name
     x = images[:, channels]
     assert x.shape[1] == len(exp_swin) + len(exp_ter)
@@ -350,10 +528,17 @@ def run_case(path, overrides, exp_swin, exp_ter, head, pretrained, images, targe
         sw, te = bb.stages(x)
         for f, c, st in zip(sw, bb.swin.out_channels_list, STRIDES):
             assert tuple(f.shape[1:]) == (c, HP // st, WP // st), (name, "swin", tuple(f.shape))
-        if exp_ter:
+        if rcaf:                                        # each aux branch projected to the RGB widths
+            assert len(te) == len(exp_ter), name
+            for branch in te:
+                for f, c, st in zip(branch, bb.swin.out_channels_list, STRIDES):
+                    assert tuple(f.shape[1:]) == (c, HP // st, WP // st), (name, "aux", tuple(f.shape))
+        elif exp_ter:
             for f, c, st in zip(te, TERRAIN_CHANNELS, STRIDES):
                 assert tuple(f.shape[1:]) == (c, HP // st, WP // st), (name, "terrain", tuple(f.shape))
         feats = bb(x)
+        if rcaf:
+            assert all(torch.all(c == 0) for c in bb.fusion.last_cross), (name, "F' must be 0 at init")
     shapes = {k: tuple(v.shape[1:]) for k, v in feats.items()}
     if head == "fpn":
         want = {"0": (256, 88, 112), "1": (256, 44, 56), "2": (256, 22, 28), "3": (256, 11, 14),
@@ -363,18 +548,28 @@ def run_case(path, overrides, exp_swin, exp_ter, head, pretrained, images, targe
     assert shapes == want, (name, shapes)
 
     assert (bb.gate is not None) == bool(cfg["model"].get("band_gate")), name
+    if bb.gate is not None:
+        assert (bb.gate.neutral is not None) == bool(cfg["model"]["band_gate_neutral"]), name
+    cascade = bool(cfg["model"].get("cascade"))
+    assert seg or isinstance(model.roi_heads, CascadeRoIHeads) == cascade, name
     if cfg["model"].get("boundary_head"):
         assert isinstance(model.roi_heads, BoundaryRoIHeads), name
     picked = None if seg else spy_ohem(model, cfg)
     model.train()
     losses = model(list(x), [{k: v for k, v in t.items() if k != "orig_size"} for t in targets])
     assert ("loss_boundary" in losses) == bool(cfg["model"].get("boundary_head")), (name, list(losses))
+    assert ("loss_classifier_2" in losses) == cascade and ("loss_box_reg_1" in losses) == cascade, (name, list(losses))
     if picked is not None:
         assert picked and all(0 < n <= cfg["model"]["ohem_rois"] for n in picked[-1]), (name, picked)
     loss = sum(losses.values())
     assert all(torch.isfinite(v) for v in losses.values()), (name, losses)
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    if rcaf:
+        assert all(p.grad is None for m in bb.frozen_modules() for p in m.parameters()), (name, "frozen branch trained")
+        assert all(a.out.weight.grad is not None for lvl in bb.fusion.attn for a in lvl), (name, "no grad into F'")
+        if bb.gate is not None:                     # the e8 gate must learn through the frozen branches
+            assert bb.gate.mlp[-1].weight.grad is not None and bb.gate.mlp[-1].weight.grad.abs().sum() > 0, name
 
     model.eval()
     with torch.no_grad():
@@ -388,7 +583,8 @@ def run_case(path, overrides, exp_swin, exp_ter, head, pretrained, images, targe
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"{name:22s} swin={exp_swin} terrain={exp_ter}\n"
           f"{'':22s} swin C2-C5={[tuple(f.shape[1:]) for f in sw]}"
-          + (f"\n{'':22s} terr C2-C5={[tuple(f.shape[1:]) for f in te]}" if exp_ter else "")
+          + (f"\n{'':22s} aux C2-C5={[tuple(f.shape[1:]) for f in te[0]]} x{len(te)}" if rcaf else
+             f"\n{'':22s} terr C2-C5={[tuple(f.shape[1:]) for f in te]}" if exp_ter else "")
           + f"\n{'':22s} to head={shapes}\n{'':22s} losses={ {k: round(float(v), 3) for k, v in losses.items()} } "
           f"params={n_params:.1f}M dets={[len(o['scores']) for o in outs]}")
 
@@ -404,6 +600,8 @@ def main():
     check_ohem_topk()
     check_seg()
     check_gate_boundary()
+    check_cascade()
+    check_rcaf()
     check_fold_all([o for o in args.override if o.startswith("data.")])
     try:
         build_model(load_config("configs/e5.yaml", ["model.optical=resnet18", "data.swin_norm=satlas",

@@ -1,0 +1,8 @@
+# E8 (final): plain early-fusion Mask R-CNN (E2) + scale-only band gate x' = g * x (models/gate.py).
+# No boundary head, no learned neutral value: the only change from E2 is the per-image band scaling.
+_base_: e2.yaml
+name: e8_final
+model:
+  band_gate: true
+  band_gate_neutral: false
+  boundary_head: false

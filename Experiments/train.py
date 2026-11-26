@@ -37,6 +37,7 @@ from config import ALL_FOLD, load_config, parse_fold, resolve_path, resolve_stre
 from data import build_loaders, build_monitor_loader, stats_path, stream_indices
 from eval import append_row, evaluate
 from models.build import build_model, param_groups
+from models.rcaf import load_branches
 
 
 def set_seed(seed: int):
@@ -88,12 +89,15 @@ def main():
     train_dl, val_dl, val_recs = build_loaders(cfg, args.fold, args.seed)
     monitor = build_monitor_loader(cfg) if cfg.get("monitor") else None   # GeoAI chips, report only
     shutil.copy(stats_path(cfg, args.fold), run_dir / "stats.json")   # normalisation, for inference
-    if args.init or args.resume:
-        cfg["model"]["pretrained"] = False                 # weights come from the checkpoint
+    branch_init = cfg["model"].get("branch_init")
+    if args.init or args.resume or branch_init:
+        cfg["model"]["pretrained"] = False                 # weights come from the checkpoint(s)
     model = build_model(cfg).to(device)
     if args.init:
         model.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=False)["model"])
         print("init from", args.init)
+    elif branch_init and not args.resume:                  # rcaf phase 2: unimodal backbones (models/rcaf.py)
+        load_branches(model, branch_init)
     n_all = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"params {n_all / 1e6:.1f}M, trainable {n_train / 1e6:.1f}M "

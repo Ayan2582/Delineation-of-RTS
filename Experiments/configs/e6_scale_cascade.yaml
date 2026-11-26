@@ -1,0 +1,5 @@
+# E6 with the scale-only band gate and the cascade box head. Compare with e6_cascade.
+_base_: e6_cascade.yaml
+name: e6_scale_cascade
+model:
+  band_gate_neutral: false
